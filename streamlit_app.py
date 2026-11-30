@@ -53,7 +53,7 @@ except ImportError:  # pragma: no cover
 MASTER_SHEET_URLS = {
     # 野菜マスタ_テンプレート（No.9 色の2日連続 / No.17 赤黄緑）
     'veg': 'https://docs.google.com/spreadsheets/d/11taIDQoH-ibT1pJ9ewUkBK7IcAEWhThmX4kEPVD-vrY/edit?gid=519185715#gid=519185715',
-    # 調味料（No.8 食材と調味料の被り / No.19 同じ調味料のみの味付け）
+    # 調味料（確認アラート：同じ調味料が1食で2品以上／食材と調味料の素材被り）
     'seasoning': 'https://docs.google.com/spreadsheets/d/1B_N6oLULtCHT_s9Ob6HkQ6Y-6IlU0i2wJ6RBR_Ukufs/edit?gid=952926231#gid=952926231',
     # 食材データ（No.12 当日揚げ / No.21 禁止食材 / No.14 レシピ別栄養価）
     # 複数タブを使うため、ブック全体をxlsxとして取得します（gidは不要）。
@@ -140,7 +140,7 @@ DISC_BOOK_URL = 'https://docs.google.com/spreadsheets/d/1PdY1Ibwwl7C3apPGEtTn0sG
 
 MASTER_META = {
     'veg':       ('野菜マスタ', 'csv',  '野菜マスタ_テンプレート.csv', 'No.9 / No.17'),
-    'seasoning': ('調味料',     'csv',  '調味料.csv',                  'No.8 / No.19'),
+    'seasoning': ('調味料',     'csv',  '調味料.csv',                  '確認アラート'),
     'shoku':     ('食材データ', 'xlsx', '食材データ.xlsx',             'No.12 / No.21 / No.14'),
 }
 
