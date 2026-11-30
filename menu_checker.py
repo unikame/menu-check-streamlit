@@ -3250,9 +3250,9 @@ def _name_has_seasoning_kw(kw, recipe_name):
     return any(a in n for a in SEASONING_NAME_ALIASES.get(kw, (kw,)))
 
 
-FLAVOR_NAME_WORDS = ['醤油', '和風', '味噌', 'ポン酢', '甘酢', '中華', '洋風']
+FLAVOR_NAME_WORDS = ['醤油', '和風', '味噌', 'ポン酢', '甘酢', '中華', '洋風', 'バター']
 # 同じ食事の中だけで見る味付けワード（翌日の食事までは見ない）。例：バター（2/8夜 チキンステーキ 塩レモンバターソース×うまい菜のバターソテー）。担当者判断・2026/11：翌日に続くバターは指摘しない
-FLAVOR_SAME_MEAL_WORDS = ['バター']
+FLAVOR_SAME_MEAL_WORDS = []
 # No.8（味付けワードの被り）：1食の中で、レシピ名に同じ味付けワードが2品以上に出ているとNG
 # （担当者指摘・2026/11：2/1夜 副菜1「鶏さつまの出汁醤油」×副菜2「オクラと人参の和風醤油和え」で『醤油』、
 #   副菜2×サラダ「水菜としば漬けの和風サラダ」で『和風』が被っている）。ワードは設定シート（キーワード）で編集できる。
@@ -5419,7 +5419,8 @@ SEASONING_DUP_EXCLUDE_KW = ['食塩', '塩こしょう', 'こしょう', '胡椒
                             'サラダ油', 'ごま油', '片栗粉', '小麦粉', 'だし', 'ダシ', '出汁', 'コンソメ', '味覇', 'シャンタン', '醤油',
                             'マヨネーズ', 'ウスターソース', '酢', 'ケチャップ', 'ソース', '味噌']
 FLAVOR_GAP_DAYS = 3.0   # メニュー名の味付けワードを、この日数（昼=0日・夜=0.5日で計算）未満で再び出したらアラート（0＝同じ食事内だけ見る）
-_SETTINGS_RETIRED_LABELS = {'No.8 味付けワードを続けない日数'}   # 旧項目名：設定シートに残っていても注意を出さず無視する
+_SETTINGS_RETIRED_LABELS = {'No.8 味付けワードを続けない日数', 'No.8 味付けの語尾（自動で拾う）',
+                            '調味料名の語尾（味付けの言葉を取り出すとき外す）', '調味料名から外す言葉（メーカー名・産地など）'}   # 旧項目名：設定シートに残っていても注意を出さず無視する
 
 
 def _short_dish(n, w=None, limit=16):
@@ -5463,39 +5464,71 @@ def _alerts_seasoning_same_meal(data):
     return out
 
 
+# メニュー名の重複で見ない言葉（料理名・食材・調理法など。味付けではない言葉）。設定シート「キーワード」で編集できる。
+# 担当者指定（2026/11）：味付けの言葉は8種に限定せず、メニュー名（食材CSVのレシピ名）に同じ単語が3日未満で出たらアラートにする。
+# 言葉の一覧は作らず、メニュー名を単語に区切って比べる。野菜名はNo.6・No.30が見るので、ここでは見ない。
+NAME_DUP_IGNORE_WORDS = ['サラダ', 'ハンバーグ', '煮物', '野菜', 'フライ', 'カツ', 'コロッケ', '豆腐', '真丈', '唐揚', '天ぷら', 'メンチ',
+                         'ステーキ', 'シチュー', '煮込', '炒め', '和え', '焼き', '揚げ', 'ビーフ', '豚肉', '鶏肉', '牛肉', '白身魚', '海老',
+                         'カニ', 'ソーセージ', 'ポテト', '春雨', 'パスタ', 'おまかせ', '本日', '店主', '名店', '監修', '名物', '要試作',
+                         'サクサク', 'ごろごろ', 'たっぷり', 'ひとくち', 'ごろっと', 'コク旨', '彩り', '入り', '仕立て', 'ミート', 'チキン', 'ボール',
+                         '中津', '粗挽', '肉屋', '国産', '北海道', '九州', '仙台', '広島', '博多', '銚子', '三元豚', '黒毛和牛']
+
+
+def _name_dup_tokens(name, listed):
+    """メニュー名（☆より前）を単語（カタカナ・漢字の連なり）に区切る。FLAVOR_NAME_WORDS の言葉は、漢字の連なりの中にあっても必ず取り出す（和風醤油和え→和風・醤油）。"""
+    head = _nfkc(str(name)).split('☆')[0]
+    out = set()
+    for seg in re.split(r'[\s・/／、,，()（）「」『』!！*＊のとや]+', head):
+        for w in re.findall(r'[ァ-ヶー]{2,}|[一-龥々]{2,}', seg):
+            out.add(w)
+    for w in listed:
+        if w in head:
+            out.add(w)
+    ign = [_nfkc(x) for x in NAME_DUP_IGNORE_WORDS if str(x).strip()]
+    res = set()
+    for w in out:
+        if w in listed:
+            res.add(w)
+            continue
+        if any(any(w == x or w in x or x in w for x in listed) for _ in [0]):   # 一覧の言葉を含む長い言葉は、一覧の言葉に任せる
+            continue
+        if any(i in w for i in ign) or _name_veg_set(w):
+            continue
+        res.add(w)
+    return res
+
+
 def _alerts_flavor_gap(data):
-    """メニュー名に入っている味付けワード（FLAVOR_NAME_WORDS）が、FLAVOR_GAP_DAYS日未満の間隔で重複していたら確認アラート。
-    同じ食事内で2品以上に出ている場合も対象。FLAVOR_SAME_MEAL_WORDS（バターなど）は同じ食事内だけ見る。
-    続いている食事はまとめて1件にする（昼=0日・夜=0.5日で間隔を計算）。"""
+    """メニュー名（食材CSVのレシピ名）に同じ単語が、FLAVOR_GAP_DAYS日（既定3日）未満の間隔で別の食事にも出ていたら確認アラート（担当者指定・2026/11）。
+    味付けの言葉は8種に限定せず、メニュー名を単語に区切って比べる（FLAVOR_NAME_WORDS＝醤油・和風・味噌などは、必ず単語として見る）。
+    料理名・食材などの言葉は NAME_DUP_IGNORE_WORDS で除く。同じ食事内の重複は見ない（調味料の商品で見る「調味料の重複」が担当）。
+    メニュー名は「☆」より前だけを見る。隣り合う食事の組ごとに1件（昼=0日・夜=0.5日で間隔を計算）。"""
     gap = float(FLAVOR_GAP_DAYS or 0)
-    far = list(dict.fromkeys(_nfkc(w) for w in FLAVOR_NAME_WORDS if str(w).strip()))
-    same_only = [w for w in dict.fromkeys(_nfkc(w) for w in FLAVOR_SAME_MEAL_WORDS if str(w).strip()) if w not in far]
+    listed = list(dict.fromkeys(_nfkc(w) for w in list(FLAVOR_NAME_WORDS) + list(FLAVOR_SAME_MEAL_WORDS) if str(w).strip()))
     out = []
+    if gap <= 0:
+        return out
     meals = {}
     for d in data.date_range:
         for slot in ('昼', '夜'):
             meals[(d, slot)] = [n for n in sorted(raw_dish_names_slot(data, d, slot)) if not _is_mixed_rice(n)]
     keys = sorted(meals, key=lambda k: (k[0], 0 if k[1] == '昼' else 1))
     tm = lambda k: k[0].toordinal() + (0.5 if k[1] == '夜' else 0)
-    for w in far + same_only:
-        use_gap = gap if w in far else 0
-        occ = []
-        for k in keys:
-            hits = [n for n in meals[k] if w in _nfkc(n).split('☆')[0]]   # ☆以降（1個(万能醤油)など）は商品の単位・名称なので、メニュー名として見ない
-            if hits:
-                occ.append((k, hits))
-        # 同じ食事内で2品以上
-        for k, hits in occ:
-            if len(hits) >= 2:
-                parts = '・'.join(_short_dish(n, w) for n in hits[:4])
-                out.append(f'【メニュー名の重複】「{w}」が同じ食事内で重複しています：{_meal_lab(*k)}（{parts}）')
-        # 前の食事との間隔が gap 日未満（隣り合う食事の組ごとに1件）
-        if use_gap > 0:
-            for (k1, h1), (k2, h2) in zip(occ, occ[1:]):
-                if tm(k2) - tm(k1) < use_gap:
-                    out.append(f'【メニュー名の重複】「{w}」が{use_gap:g}日未満の間隔で重複しています：'
-                               f'{_meal_lab(*k1)}（{"・".join(_short_dish(n, w) for n in h1[:2])}） → '
-                               f'{_meal_lab(*k2)}（{"・".join(_short_dish(n, w) for n in h2[:2])}）')
+    occ = {}
+    for k in keys:
+        by_word = {}
+        for n in meals[k]:
+            for w in _name_dup_tokens(n, listed):
+                by_word.setdefault(w, []).append(n)
+        for w, hits in by_word.items():
+            occ.setdefault(w, []).append((k, hits))
+    for w in sorted(occ):
+        seq = occ[w]
+        for (k1, h1), (k2, h2) in zip(seq, seq[1:]):
+            if tm(k2) - tm(k1) < gap:
+                out.append(f'【メニュー名の重複】「{w}」が{gap:g}日未満の間隔で重複しています：'
+                           f'{_meal_lab(*k1)}（{"・".join(_short_dish(n, w) for n in h1[:2])}） → '
+                           f'{_meal_lab(*k2)}（{"・".join(_short_dish(n, w) for n in h2[:2])}）')
     return out
 
 
@@ -5707,11 +5740,13 @@ SETTINGS_SPEC = [
     ('メニュー名の野菜の隣り合い判定から除く野菜', 'キーワード', 'NAME_VEG_ADJ_EXCLUDE', 'words',
      'メニュー名に入っていても、隣り合いのNo.30で見ない野菜'),
     ('No.8 味付けワードを空ける日数', '数値', 'FLAVOR_GAP_DAYS', 'float',
-     'メニュー名の味付けワードが、この日数未満の間隔で重複したら確認アラート（昼=0日・夜=0.5日で計算。3＝3日。0にすると同じ食事内の重複だけ見る）'),
+     'メニュー名の味付けワードが、この日数未満の間隔で別の食事にも出たら確認アラート（昼=0日・夜=0.5日で計算。3＝3日。0にすると見ない）'),
     ('No.8 味付けワード（メニュー名が被るとNG）', 'キーワード', 'FLAVOR_NAME_WORDS', 'words',
-     'メニュー名にこの言葉が入った料理が、1食に2品以上、または上の日数未満の間隔で出るとアラート（醤油・和風など）'),
+     'メニュー名の単語は、この一覧に限らず全て見る。ここに書いた言葉（醤油・和風・味噌など）は、漢字の連なりの中にあっても必ず単語として取り出す（取りこぼし防止用）'),
+    ('No.8 メニュー名の重複で見ない言葉（料理名・食材など）', 'キーワード', 'NAME_DUP_IGNORE_WORDS', 'words',
+     'メニュー名に同じ単語が3日未満で出たらアラートにするとき、見ない言葉（サラダ・ハンバーグなど味付けではない言葉）。足すと、その言葉を含む単語は見ない'),
     ('No.8 味付けワード（同じ食事内だけ）', 'キーワード', 'FLAVOR_SAME_MEAL_WORDS', 'words',
-     '1食の中で、メニュー名にこの言葉が2品以上に出るとアラート。翌日の食事までは見ない（バターなど）'),
+     '上の「味付けワード（メニュー名が被るとNG）」と同じ扱い（以前の項目の名残。ここに書いた言葉も、上と同じに見る）'),
     ('No.38 味付けワード（バターなど）', 'キーワード', 'LEAFY_BUTTER_SAUCE_WORDS', 'words',
      'この言葉をメニュー名に含み、かつ葉物・炒め/ソテーを含むメニューが対象'),
     ('No.38 葉物のワード', 'キーワード', 'LEAFY_BUTTER_LEAF_WORDS', 'words', '葉物として扱う野菜名'),
