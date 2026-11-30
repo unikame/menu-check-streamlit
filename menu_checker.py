@@ -5407,6 +5407,121 @@ def check_rule32(data):
     return pd.DataFrame(viol)
 
 
+# ---------------------------------------------------------------------------
+# 調味料・メニュー名の重複は「違反」ではなく「確認アラート」（マスタ・設定の確認欄の黄色い警告）として出す
+# （担当者判断・2026/11：使用量などの制限は設けず、調味料は『1食内』、メニュー名は『3日空ける』の重複だけをシンプルに見る）。
+# 対象：①同じ調味料が1食で2品以上のメニューに使われている ②メニュー名の味付けワード（醤油・和風など）が3日未満で重複
+#       ③食材と調味料の素材名被り（旧No.8） ④葉物×バターの炒め物の間隔（旧No.38）
+# ---------------------------------------------------------------------------
+FLAVOR_GAP_DAYS = 3.0   # メニュー名の味付けワードを、この日数（昼=0日・夜=0.5日で計算）未満で再び出したらアラート（0＝同じ食事内だけ見る）
+_SETTINGS_RETIRED_LABELS = {'No.8 味付けワードを続けない日数'}   # 旧項目名：設定シートに残っていても注意を出さず無視する
+
+
+def _short_dish(n, w=None, limit=16):
+    n = _nfkc(str(n))
+    head = n.split('☆')[0]
+    if w and w in head:
+        return head[:limit]
+    return (head or n)[:limit]
+
+
+def _meal_lab(d, slot):
+    return f'{d.month}/{d.day}{slot}'
+
+
+def _alerts_seasoning_same_meal(data):
+    """同じ調味料（商品ID）が、1食（昼/夜は別）の中で2品以上のメニューに使われていたら確認アラート。
+    使用量は見ない。基礎調味料（BASE_SEASONING_KW）は毎食使うので数えない。"""
+    out = []
+    if not data.seasoning_ids or not data.day_csv:
+        return out
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            df = data.day_csv.get((d.month, slot))
+            if df is None:
+                continue
+            sub = df[(df['md'] == (d.month, d.day)) & (~df['レシピ名'].astype(str).str.contains('備品', na=False))]
+            if not len(sub):
+                continue
+            ids = pd.to_numeric(sub['商品ID'], errors='coerce')
+            seas = sub[ids.isin(data.seasoning_ids)]
+            by_id = {}
+            for _, r in seas.iterrows():
+                nm = str(r['商品名'])
+                if cm.is_noise(nm) or is_base_seasoning(nm):
+                    continue
+                by_id.setdefault((int(pd.to_numeric(r['商品ID'], errors='coerce')), nm), set()).add(str(r['レシピ名']))
+            for (pid, nm), recipes in sorted(by_id.items(), key=lambda x: x[0][1]):
+                if len(recipes) >= 2:
+                    rs = '・'.join(_short_dish(x) for x in sorted(recipes)[:4])
+                    out.append(f'【調味料の重複】{_meal_lab(d, slot)}：「{_nfkc(nm)[:22]}」が{len(recipes)}品のメニューで使われています（{rs}）')
+    return out
+
+
+def _alerts_flavor_gap(data):
+    """メニュー名に入っている味付けワード（FLAVOR_NAME_WORDS）が、FLAVOR_GAP_DAYS日未満の間隔で重複していたら確認アラート。
+    同じ食事内で2品以上に出ている場合も対象。FLAVOR_SAME_MEAL_WORDS（バターなど）は同じ食事内だけ見る。
+    続いている食事はまとめて1件にする（昼=0日・夜=0.5日で間隔を計算）。"""
+    gap = float(FLAVOR_GAP_DAYS or 0)
+    far = list(dict.fromkeys(_nfkc(w) for w in FLAVOR_NAME_WORDS if str(w).strip()))
+    same_only = [w for w in dict.fromkeys(_nfkc(w) for w in FLAVOR_SAME_MEAL_WORDS if str(w).strip()) if w not in far]
+    out = []
+    meals = {}
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            meals[(d, slot)] = [n for n in sorted(raw_dish_names_slot(data, d, slot)) if not _is_mixed_rice(n)]
+    keys = sorted(meals, key=lambda k: (k[0], 0 if k[1] == '昼' else 1))
+    tm = lambda k: k[0].toordinal() + (0.5 if k[1] == '夜' else 0)
+    for w in far + same_only:
+        use_gap = gap if w in far else 0
+        occ = []
+        for k in keys:
+            hits = [n for n in meals[k] if w in _nfkc(n)]
+            if hits:
+                occ.append((k, hits))
+        # 同じ食事内で2品以上
+        for k, hits in occ:
+            if len(hits) >= 2:
+                parts = '・'.join(_short_dish(n, w) for n in hits[:4])
+                out.append(f'【メニュー名の重複】「{w}」が同じ食事内で重複しています：{_meal_lab(*k)}（{parts}）')
+        # 前の食事との間隔が gap 日未満（隣り合う食事の組ごとに1件）
+        if use_gap > 0:
+            for (k1, h1), (k2, h2) in zip(occ, occ[1:]):
+                if tm(k2) - tm(k1) < use_gap:
+                    out.append(f'【メニュー名の重複】「{w}」が{use_gap:g}日未満の間隔で重複しています：'
+                               f'{_meal_lab(*k1)}（{"・".join(_short_dish(n, w) for n in h1[:2])}） → '
+                               f'{_meal_lab(*k2)}（{"・".join(_short_dish(n, w) for n in h2[:2])}）')
+    return out
+
+
+def _alerts_from_rule(data, fn, tag):
+    """従来の違反チェック（DataFrameを返す関数）の結果を、確認アラートの文章にして返す。"""
+    out = []
+    df = fn(data)
+    if df is None or not len(df):
+        return out
+    for _, r in df.iterrows():
+        wd = str(r.get('曜日', '')).split('/')[0]
+        out.append(f'【{tag}】{r["日付"]}{wd}：{r["ルール"]}（{r["該当箇所"]}）')
+    return list(dict.fromkeys(out))
+
+
+def _seasoning_alerts(data):
+    """調味料・メニュー名の重複を確認アラート（警告）として data.master_checks に追加する。"""
+    jobs = [
+        ('調味料の重複（1食内）', lambda: _alerts_seasoning_same_meal(data)),
+        ('メニュー名の味付けワード', lambda: _alerts_flavor_gap(data)),
+        ('食材と調味料の素材被り', lambda: _alerts_from_rule(data, check_rule8, '素材の重複')),
+        ('葉物×バターの炒め物', lambda: _alerts_from_rule(data, check_rule38, 'バター×葉物の間隔')),
+    ]
+    for label, job in jobs:
+        try:
+            for msg in job():
+                data.master_checks.append(('警告', msg))
+        except Exception as ex:  # noqa: BLE001
+            data.master_checks.append(('注意', f'{label}の確認アラートの途中でエラーが出ました（{ex}）'))
+
+
 ALL_RULES = [
     ('No.1 メイン/サブ商材1週間ルール（酷似商材含む）', check_rule1),
     # ('No.2 メイン/サブ見た目酷似1週間+月2回ルール', check_rule2),  # ユーザー指示によりいったん無効化（商品IDが異なる場合は検出しない方針）
@@ -5414,10 +5529,6 @@ ALL_RULES = [
     ('No.4/36 コロッケ間隔', check_rule4_36),
     ('No.6 同一食材の複数レシピ重複（1食内）', check_rule6),
     ('No.6 メニュー名の野菜名の被り（1食内）', check_rule6_name_veg),
-    ('No.38 葉物を入れたバターの炒め物の間隔', check_rule38),
-    ('No.8 食材+調味料の複数レシピ重複（1食内）', check_rule8),
-    ('No.8 味付けワードの被り（メニュー名・1食内）', check_rule8_flavor),
-    ('No.8 味付けワードの連続（メニュー名・翌日まで）', check_rule8_flavor_adjacent),
     ('No.9 見た目（色）が同じ野菜の2日連続', check_rule9),
     ('No.10 単一食材メニューの1週間ルール', check_rule10),
     ('No.11 自然解凍1品ルール', check_rule11),
@@ -5428,7 +5539,6 @@ ALL_RULES = [
     ('No.16 固形（個・切・枚）はメイン・サブメイン・副菜1で2種まで', check_rule16),
     ('No.17 1食で赤・黄・緑を使用（黄は常にクリア扱い）', check_rule17),
     ('No.18 1食の重量下限（M=212g・平日昼は除く）', check_rule18),
-    ('No.19 同じ調味料のみでの味付け禁止', check_rule19),
     ('No.20 だし味付け1品以上', check_rule20),
     ('No.21 禁止食材・調味料', check_rule21),
     ('No.22 魚メニュー3日に1回', check_rule22),
@@ -5591,12 +5701,12 @@ SETTINGS_SPEC = [
     ('FD限定の魚メニュー', 'キーワード', 'FISH_FD_ONLY', 'words', 'FDの「本日の魚料理」として扱う魚メニュー名'),
     ('メニュー名の野菜の隣り合い判定から除く野菜', 'キーワード', 'NAME_VEG_ADJ_EXCLUDE', 'words',
      'メニュー名に入っていても、隣り合いのNo.30で見ない野菜'),
-    ('No.8 味付けワードを続けない日数', '数値', 'FLAVOR_ADJ_DAYS', 'int',
-     'メニュー名の味付けワードを、この日数先の昼・夜まで続けない（1＝翌日の昼・夜まで。0にすると連続は見ない）'),
+    ('No.8 味付けワードを空ける日数', '数値', 'FLAVOR_GAP_DAYS', 'float',
+     'メニュー名の味付けワードが、この日数未満の間隔で重複したら確認アラート（昼=0日・夜=0.5日で計算。3＝3日。0にすると同じ食事内の重複だけ見る）'),
     ('No.8 味付けワード（メニュー名が被るとNG）', 'キーワード', 'FLAVOR_NAME_WORDS', 'words',
-     '1食の中で、メニュー名にこの言葉が2品以上に出るとNG。さらに翌日の食事にも続けて出るとNG（醤油・和風など）'),
+     'メニュー名にこの言葉が入った料理が、1食に2品以上、または上の日数未満の間隔で出るとアラート（醤油・和風など）'),
     ('No.8 味付けワード（同じ食事内だけ）', 'キーワード', 'FLAVOR_SAME_MEAL_WORDS', 'words',
-     '1食の中で、メニュー名にこの言葉が2品以上に出るとNG。翌日の食事までは見ない（バターなど）'),
+     '1食の中で、メニュー名にこの言葉が2品以上に出るとアラート。翌日の食事までは見ない（バターなど）'),
     ('No.38 味付けワード（バターなど）', 'キーワード', 'LEAFY_BUTTER_SAUCE_WORDS', 'words',
      'この言葉をメニュー名に含み、かつ葉物・炒め/ソテーを含むメニューが対象'),
     ('No.38 葉物のワード', 'キーワード', 'LEAFY_BUTTER_LEAF_WORDS', 'words', '葉物として扱う野菜名'),
@@ -5852,6 +5962,8 @@ def apply_settings(tab_rows):
     grouped = {}
     for tab, rows in (tab_rows or {}).items():
         for lab, val, _note in rows:
+            if lab in _SETTINGS_RETIRED_LABELS:
+                continue
             if lab not in by_label:
                 msgs.append(('注意', f'設定シート「{tab}」：項目名「{lab}」は未対応のため無視しました（項目名を書き換えていませんか）'))
                 continue
@@ -6218,6 +6330,7 @@ def run_all_checks(xlsx_path, night_csv_paths=None, day_csv_paths=None, veg_mast
     _DESSERT_CTX['data'] = None
     _master_gap_checks(data)
     _disc_usage_checks(data)
+    _seasoning_alerts(data)
     if frames:
         combined = pd.concat(frames, ignore_index=True)
         combined['No'] = combined['No'].astype(int)
