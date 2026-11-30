@@ -5413,6 +5413,11 @@ def check_rule32(data):
 # 対象：①同じ調味料が1食で2品以上のメニューに使われている ②メニュー名の味付けワード（醤油・和風など）が3日未満で重複
 #       ③食材と調味料の素材名被り（旧No.8） ④葉物×バターの炒め物の間隔（旧No.38）
 # ---------------------------------------------------------------------------
+# 「同じ調味料が1食で2品以上」のアラートで数えない調味料（商品名にこの言葉があれば数えない）。担当者確認の上で決めた案（2026/11）。
+# 広い一覧（BASE_SEASONING_KW）はソース・タレ・味噌・ポン酢まで除外してしまうため、このアラートでは使わない
+SEASONING_DUP_EXCLUDE_KW = ['食塩', '塩こしょう', 'こしょう', '胡椒', '砂糖', '上白糖', '三温糖', 'みりん', '料理酒',
+                            'サラダ油', 'ごま油', '片栗粉', '小麦粉', 'だし', 'ダシ', '出汁', 'コンソメ', '味覇', 'シャンタン', '醤油',
+                            'マヨネーズ', 'ウスターソース', '酢', 'ケチャップ', 'ソース', '味噌']
 FLAVOR_GAP_DAYS = 3.0   # メニュー名の味付けワードを、この日数（昼=0日・夜=0.5日で計算）未満で再び出したらアラート（0＝同じ食事内だけ見る）
 _SETTINGS_RETIRED_LABELS = {'No.8 味付けワードを続けない日数'}   # 旧項目名：設定シートに残っていても注意を出さず無視する
 
@@ -5431,7 +5436,7 @@ def _meal_lab(d, slot):
 
 def _alerts_seasoning_same_meal(data):
     """同じ調味料（商品ID）が、1食（昼/夜は別）の中で2品以上のメニューに使われていたら確認アラート。
-    使用量は見ない。基礎調味料（BASE_SEASONING_KW）は毎食使うので数えない。"""
+    使用量は見ない。毎食使う調味料（SEASONING_DUP_EXCLUDE_KW：塩・砂糖・だし・醤油など）は数えない。"""
     out = []
     if not data.seasoning_ids or not data.day_csv:
         return out
@@ -5448,7 +5453,7 @@ def _alerts_seasoning_same_meal(data):
             by_id = {}
             for _, r in seas.iterrows():
                 nm = str(r['商品名'])
-                if cm.is_noise(nm) or is_base_seasoning(nm):
+                if cm.is_noise(nm) or any(_nfkc(k) in _nfkc(nm) for k in SEASONING_DUP_EXCLUDE_KW if str(k).strip()):
                     continue
                 by_id.setdefault((int(pd.to_numeric(r['商品ID'], errors='coerce')), nm), set()).add(str(r['レシピ名']))
             for (pid, nm), recipes in sorted(by_id.items(), key=lambda x: x[0][1]):
@@ -5476,7 +5481,7 @@ def _alerts_flavor_gap(data):
         use_gap = gap if w in far else 0
         occ = []
         for k in keys:
-            hits = [n for n in meals[k] if w in _nfkc(n)]
+            hits = [n for n in meals[k] if w in _nfkc(n).split('☆')[0]]   # ☆以降（1個(万能醤油)など）は商品の単位・名称なので、メニュー名として見ない
             if hits:
                 occ.append((k, hits))
         # 同じ食事内で2品以上
@@ -5716,7 +5721,9 @@ SETTINGS_SPEC = [
      'メニュー名にこの言葉を含むものもデザートとして扱う（コードの既定の語に追加される）'),
     # ---- 以下は「言葉の一覧」タブ（これまでコードの中にあった言葉の一覧）----
     ('基礎調味料の言葉（調味料の被りに数えない）', '言葉の一覧', 'BASE_SEASONING_KW', 'words',
-     'ほぼ全ての料理に入る基礎調味料。商品名にこの言葉があれば、No.6・No.8・No.19で調味料の被りに数えない'),
+     'ほぼ全ての料理に入る基礎調味料。商品名にこの言葉があれば、No.6・素材の重複（旧No.8）で調味料の被りに数えない'),
+    ('調味料の重複アラートで数えない言葉', '言葉の一覧', 'SEASONING_DUP_EXCLUDE_KW', 'words',
+     '「同じ調味料が1食で2品以上」のアラートで、数えない調味料。商品名にこの言葉があれば数えない（塩・砂糖・だしなど毎食使うもの）。上の「基礎調味料の言葉」とは別の、もっと狭い一覧'),
     ('基礎野菜の言葉', '言葉の一覧', 'BASE_VEG_KW', 'words',
      '下ごしらえ済みの定番野菜（白ネギ・玉ねぎ・人参など）の言葉'),
     ('大豆・豆腐系の言葉', '言葉の一覧', 'SOY_KW', 'words',
