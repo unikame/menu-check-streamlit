@@ -3884,6 +3884,33 @@ def check_rule6(data):
     return pd.DataFrame(viol)
 
 
+# 1食内のメニュー名の野菜名の被り（No.6）で『同じ仲間』として数える野菜名のグループ（担当者指摘・2026/11：2/11夜 副菜2
+# 『麦味噌大根でいぶりがっこ風ポテト和え』×サラダ『さつま芋の塩レモンサラダ』は、芋系（じゃがいも・さつま芋）が被っている）。
+# 各言葉は、野菜名（NAME_VEG_PATTERNSの名前）か、メニュー名にそのまま入る言葉。設定シート「言葉の一覧」で編集できる。
+NAME_VEG_GROUPS = {
+    'じゃがいも': ('じゃがいも', 'さつま芋', 'ポテト'),
+    'さつま芋': ('じゃがいも', 'さつま芋', 'ポテト'),
+    'ポテト': ('じゃがいも', 'さつま芋', 'ポテト'),
+}
+
+
+def _grouped_veg_set(name):
+    """_name_veg_set に、NAME_VEG_GROUPS の仲間をまとめる処理を加えた集合（仲間の野菜は1つの名前にまとめる）。"""
+    base = set(_name_veg_set(name)) - set(NAME_VEG_ADJ_EXCLUDE)
+    head = _nfkc(str(name)).split('☆')[0]
+    seen = []
+    for grp in NAME_VEG_GROUPS.values():
+        if tuple(grp) not in seen:
+            seen.append(tuple(grp))
+    out = set(base)
+    for grp in seen:
+        hit = [m for m in grp if m in base or _nfkc(m) in head]
+        if hit:
+            out -= set(hit)
+            out.add('・'.join(grp))
+    return out
+
+
 def check_rule6_name_veg(data):
     """No.6（メニュー名の野菜名の被り）：1食（昼/夜は別々）の中で、メニュー名に同じ野菜名
     （NAME_VEG_PATTERNS：ピーマン・人参・なす・大根など）が2品以上に出ているとNG。
@@ -3904,7 +3931,7 @@ def check_rule6_name_veg(data):
                 continue
             by_veg = {}
             for n in names:
-                for v in _name_veg_set(n) - set(NAME_VEG_ADJ_EXCLUDE):
+                for v in _grouped_veg_set(n):
                     by_veg.setdefault(v, []).append(n)
             by_veg = {v: h for v, h in by_veg.items() if len(h) >= 2}
             if not by_veg:
@@ -3947,7 +3974,7 @@ def check_rule6_name_veg(data):
             victim = sorted(pool, key=_pos_idx)[-1]
             dup_vegs = set(hits)
             cand = _recipe_replacement(
-                data, d, ok=lambda n: not (_name_veg_set(n) & dup_vegs),
+                data, d, ok=lambda n: not (_grouped_veg_set(n) & dup_vegs),
                 position=_pos_on(data, d, meal, victim),
                 avoid_with=set(names) - {victim}, meal=(meal, victim))
             suggestion = (f'「{victim[:18]}」を「{cand[:22]}」等、{"・".join(sorted(dup_vegs))}を含まないメニューに変更'
@@ -5471,7 +5498,11 @@ NAME_DUP_IGNORE_WORDS = ['サラダ', 'ハンバーグ', '煮物', '野菜', '�
                          'ステーキ', 'シチュー', '煮込', '炒め', '和え', '焼き', '揚げ', 'ビーフ', '豚肉', '鶏肉', '牛肉', '白身魚', '海老',
                          'カニ', 'ソーセージ', 'ポテト', '春雨', 'パスタ', 'おまかせ', '本日', '店主', '名店', '監修', '名物', '要試作',
                          'サクサク', 'ごろごろ', 'たっぷり', 'ひとくち', 'ごろっと', 'コク旨', '彩り', '入り', '仕立て', 'ミート', 'チキン', 'ボール',
-                         '中津', '粗挽', '肉屋', '国産', '北海道', '九州', '仙台', '広島', '博多', '銚子', '三元豚', '黒毛和牛']
+                         '中津', '粗挽', '肉屋', '国産', '北海道', '九州', '仙台', '広島', '博多', '銚子', '三元豚', '黒毛和牛',
+                         'ソース', 'ダレ', 'タレ']   # ソース・ダレ・タレは単独のときだけ見ない（オニオンソースなど名前つきは見る）
+
+
+_NAME_DUP_EXACT_ONLY = {'ソース', 'ダレ', 'タレ', 'たれ', 'だれ'}   # 「見ない言葉」のうち、この言葉は単語がそれと完全に同じときだけ見ない
 
 
 def _name_dup_tokens(name, listed):
@@ -5492,7 +5523,7 @@ def _name_dup_tokens(name, listed):
             continue
         if any(any(w == x or w in x or x in w for x in listed) for _ in [0]):   # 一覧の言葉を含む長い言葉は、一覧の言葉に任せる
             continue
-        if any(i in w for i in ign) or _name_veg_set(w):
+        if any((w == i) if i in _NAME_DUP_EXACT_ONLY else (i in w) for i in ign) or _name_veg_set(w):
             continue
         res.add(w)
     return res
@@ -5780,6 +5811,8 @@ SETTINGS_SPEC = [
     ('No.17 緑とみなす言葉', '言葉の一覧', 'GREEN_KW', 'words', '同、緑の言葉'),
     ('No.17 赤を補うとみなす商品名の言葉', '言葉の一覧', 'RED_SUPPLEMENT_KW_NO17', 'words',
      '野菜マスタに赤と登録されていなくても、見た目に赤を補う商品名の言葉'),
+    ('No.6 同じ仲間として数える野菜名（芋系など）', '言葉の一覧', 'NAME_VEG_GROUPS', 'wordgroups',
+     '「言葉=言葉=言葉」の形で、1行に1グループ（例：じゃがいも=さつま芋=ポテト）。1食の中のメニュー名に、同じグループの野菜が2品以上あるとNG（芋系の被りなど）。各言葉は野菜名か、メニュー名に入る言葉'),
     ('No.8 調味料の素材名の言葉', '言葉の一覧', 'SEASONING_FOOD_KW', 'words',
      '調味料に含まれる素材が、同じ食事の食材にもあるか見るときの素材名（ごま・梅・柚子など）'),
     ('No.8 素材名の言い換え', '言葉の一覧', 'SEASONING_NAME_ALIASES', 'wordgroups',
