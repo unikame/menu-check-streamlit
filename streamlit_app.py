@@ -122,6 +122,18 @@ HISTORY_SHEET_URLS = [
 ]
 
 # ============================================================================
+# ★ 過去メニューブック（月ごとのタブ「26年12月」など） ★
+#   過去メニューを1つのブックにまとめたもの。チェック対象の月より前の月のタブ（「26年12月」「26年11月」…）を
+#   新しいほうから順に読みます（新しい順に HISTORY_LOOKBACK_MONTHS か月分まで。途中でタブが無い月に当たったら、そこで止めます）。
+#   月が増えたら、ブックに「27年1月」のようにタブを足すだけです（設定シートの「履歴」タブは要りません）。
+#   URLは設定シートの「参照先」タブ（名前＝過去メニューブック）で差し替えられます。
+#   このブックが読めないときは、従来の設定シートの「履歴」タブ→コード内の一覧の順に使います。
+# ============================================================================
+HISTORY_BOOK_URL = 'https://docs.google.com/spreadsheets/d/18LZOZaVT9bPKfwoaIVU5yu5hHDxyRKTls5IGTNB6rgE/edit?gid=0#gid=0'
+HISTORY_TAB_FORMAT = '{yy}年{m}月'
+HISTORY_LOOKBACK_MONTHS = 6
+
+# ============================================================================
 # ★ 野菜の使用間隔（No.30）のシート ★
 #   担当者が直して社内で共有している「FDメニュールール（野菜）」のタブを、そのまま読みます。
 #   （設定シートに移さず、元のシートを見に行きます。シートの形は変えなくてOK）
@@ -676,8 +688,89 @@ def history_sources():
     return rows, None
 
 
-def resolve_history():
-    """過去メニューを取得して一時ファイルに書き出し、
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_history_tab(book_url, yy, month):
+    """過去メニューブックの月のタブ「26年12月」をCSVで取得して bytes で返す（1時間キャッシュ）。
+    gviz はタブ名が無いと先頭のタブを返すため、中身の名称欄の月が一致するかも確認する。"""
+    m = _SHEET_ID_RE.search(str(book_url))
+    if not m:
+        raise ValueError('過去メニューブックのURLが正しくありません')
+    tab = HISTORY_TAB_FORMAT.format(yy=yy, m=month)
+    data = _download(f'https://docs.google.com/spreadsheets/d/{m.group(1)}/gviz/tq?tqx=out:csv&sheet='
+                     + urllib.parse.quote(tab), timeout=60)
+    detected = detect_history_month(data)
+    if detected != f'{int(yy):02d}年{int(month)}月':
+        raise LookupError(f'タブ「{tab}」が見つかりません')
+    return data
+
+
+def history_from_book(book_url, from_refs, months):
+    """過去メニューブックから、チェック対象の月より前の月のタブを新しいほうから順に読む。
+    (パス一覧, 状態メッセージ一覧, 月ラベル一覧) を返す。1つも読めなければ (None, 理由) を返す。"""
+    first = min(int(y) * 12 + int(m) - 1 for y, m in months)   # 月を通し番号にした、チェック対象の最初の月
+    got, miss_in_row, errs = [], 0, []
+    for k in range(1, HISTORY_LOOKBACK_MONTHS + 4):      # 直近の月にタブが無い場合の余裕として3か月分多く探す
+        if len(got) >= HISTORY_LOOKBACK_MONTHS:
+            break
+        idx = first - k
+        yy, mo = idx // 12, idx % 12 + 1
+        try:
+            data = fetch_history_tab(book_url, f'{yy:02d}', mo)
+        except LookupError:
+            miss_in_row += 1
+            errs.append(f'{yy:02d}年{mo}月')
+            if got:
+                break          # 見つかったあとでタブが無い月に当たったら、そこで止める
+            if not got and k >= 3:
+                break          # 直近3か月にタブが無ければ、このブックには無いとみなす
+            continue
+        except Exception as e:  # noqa: BLE001
+            return None, f'過去メニューブックを読めませんでした（{e}）'
+        miss_in_row = 0
+        got.append((yy, mo, data))
+    if not got:
+        return None, '過去メニューブックに、チェック対象の月より前の「◯◯年◯月」のタブが見つかりません'
+    got.reverse()
+    paths, msgs, labels = [], [], []
+    for yy, mo, data in got:
+        path = os.path.join(TMP_DIR, f'履歴_{yy:02d}_{mo}メニュー.csv')
+        with open(path, 'wb') as f:
+            f.write(data)
+        paths.append(path)
+        label = f'{yy:02d}年{mo}月'
+        labels.append(label)
+        msgs.append((True, label))
+    # 直前の月のタブが無いときは知らせる
+    prev_idx = first - 1
+    if (got[-1][0] * 12 + got[-1][1] - 1) != prev_idx:
+        msgs.append((False, f'{prev_idx // 12:02d}年{prev_idx % 12 + 1}月：過去メニューブックにタブがありません（それ以前の月だけを使います）'))
+    if from_refs:
+        msgs.insert(0, (True, '過去メニューブック（設定シートの参照先）'))
+    return paths, msgs, labels
+
+
+def resolve_history(months=()):
+    """過去メニューを取得して一時ファイルに書き出し、(パス一覧, 状態メッセージ一覧, 月ラベル一覧) を返す。
+    過去メニューブック（月ごとのタブ）→設定シートの「履歴」タブ→コード内の一覧の順に使う。"""
+    url, from_refs = ref_url('過去メニューブック', HISTORY_BOOK_URL)
+    url = (url or '').strip()
+    months = [(int(y), int(m)) for y, m in (months or [])]
+    note = None
+    if url and not months:
+        return [], [(True, '月が分かると、過去メニューブックを読みます')], []
+    if url:
+        got = history_from_book(url, from_refs, months)
+        if got[0] is not None:
+            return got
+        note = got[1]
+    paths, msgs, labels = _resolve_history_old()
+    if note:
+        msgs.insert(0, (False, note + '。設定シートの「履歴」タブ（なければコード内の一覧）で代わりに読みます'))
+    return paths, msgs, labels
+
+
+def _resolve_history_old():
+    """旧方式：過去メニューを取得して一時ファイルに書き出し、
     (パス一覧, 状態メッセージ一覧, 月ラベル一覧) を返す。"""
     paths, msgs, labels = [], [], []
     sources, note = history_sources()
@@ -835,7 +928,7 @@ def load_sources(months=(), manual_frames=None):
     veg_tier_path, veg_tier_chip = resolve_veg_tier()
     chips.append(veg_tier_chip)
     master_paths['veg_tier'] = veg_tier_path
-    hist_paths, hist_msgs, hist_labels = resolve_history()
+    hist_paths, hist_msgs, hist_labels = resolve_history(list(months))
     hchips = [f'<span class="{"ms-ok" if ok else "ms-ng"}">'
               f'{"●" if ok else "▲"} {msg}</span>' for ok, msg in hist_msgs]
     frame_paths, frame_chips, frame_failed = resolve_frames(list(months), manual_frames)
@@ -899,7 +992,7 @@ if run:
                 'スキップしました：' + '、'.join(unnamed)
                 + '。menu_checker.py を最新版に差し替えると、ファイル名に関係なく読み込めます。')
 
-        # 過去メニューは HISTORY_SHEET_URLS からの取得のみ（アップロード欄は無し）
+        # 過去メニューは過去メニューブック（参照先タブ）からの取得のみ（アップロード欄は無し）
         hist_paths = list(history_paths)
 
         ai_client = mc.get_anthropic_client() if use_ai else None
@@ -989,7 +1082,7 @@ k5.metric('過去メニュー', '・'.join(hist_labels) if hist_labels else 'な
 if overlap:
     st.warning('過去メニューの ' + '・'.join(overlap)
                + ' は、いまチェックしている月と同じです。実質の過去データが減るため、'
-               'HISTORY_SHEET_URLS から外すか、別の月に差し替えることを検討してください。')
+               '設定シートの「履歴」タブから外すか、別の月に差し替えることを検討してください。')
 
 # ---- マスタ・設定の確認（担当者がシート側で直せるものを、結果の先頭に出す） ----
 master_checks = summary.get('master_checks') or []
