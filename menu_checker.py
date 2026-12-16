@@ -5713,6 +5713,48 @@ def _alerts_family_same_meal(data):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 1食の中で、和風だしを調味に使う料理が多すぎるときの確認アラート
+#   担当者指摘（2026/12）：2/11(木･祝)昼 サブメイン・副菜1・副菜2・サラダの5メニュー中4メニューで、調味ダレに和風だしを使っている。
+#   『調味料の重複』のアラートは、だしを毎食使う調味料として数えないため、ここで別に見る（件数が多いときだけ出す）。
+#   商品名にDASHI_ALERT_WORDSの言葉がある食材を使った料理が、1食（昼/夜は別）でDASHI_ALERT_MIN_DISHES品以上なら出す。
+# ---------------------------------------------------------------------------
+DASHI_ALERT_WORDS = ['和風だし']
+DASHI_ALERT_MIN_DISHES = 4
+
+
+def _alerts_dashi_same_meal(data):
+    out = []
+    if not data.day_csv or not DASHI_ALERT_MIN_DISHES or int(DASHI_ALERT_MIN_DISHES) <= 0:
+        return out
+    words = [_nfkc(str(w)).strip() for w in DASHI_ALERT_WORDS if str(w).strip()]
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            df = data.day_csv.get((d.month, slot))
+            if df is None:
+                continue
+            sub = df[(df['md'] == (d.month, d.day)) & (~df['レシピ名'].astype(str).str.contains('備品', na=False))]
+            if not len(sub):
+                continue
+            hit = {}
+            for _, r in sub.iterrows():
+                nm = _nfkc(str(r['商品名']))
+                qty = r.get('食材数量')
+                if pd.isna(qty) or qty == 0 or cm.is_noise(nm):
+                    continue
+                for w in words:
+                    if w in nm:
+                        hit.setdefault(w, set()).add(str(r['レシピ名']))
+                        break
+            for w, recipes in hit.items():
+                if len(recipes) >= int(DASHI_ALERT_MIN_DISHES):
+                    total = len({str(x) for x in sub['レシピ名']})
+                    rs = '・'.join(_short_dish(x) for x in sorted(recipes)[:6])
+                    out.append(f'【だしの使いすぎ】{_meal_lab(d, slot)}：「{w}」を使う料理が{len(recipes)}品あります'
+                               f'（{DASHI_ALERT_MIN_DISHES}品以上でアラート。{rs}）')
+    return out
+
+
 def _seasoning_alerts(data):
     """調味料・メニュー名の重複を確認アラート（警告）として data.master_checks に追加する。"""
     jobs = [
@@ -5721,6 +5763,7 @@ def _seasoning_alerts(data):
         ('食材と調味料の素材被り', lambda: _alerts_from_rule(data, check_rule8, '素材の重複')),
         ('葉物×バターの炒め物', lambda: _alerts_from_rule(data, check_rule38, 'バター×葉物の間隔')),
         ('同じ仲間の食材（赤しそ系など）', lambda: _alerts_family_same_meal(data)),
+        ('和風だしの使いすぎ（1食）', lambda: _alerts_dashi_same_meal(data)),
     ]
     for label, job in jobs:
         try:
@@ -6070,6 +6113,8 @@ SETTINGS_SPEC = [
      'メニュー名に入っていても、隣り合いのNo.30で見ない野菜'),
     ('No.8 味付けワードを空ける日数', '数値', 'FLAVOR_GAP_DAYS', 'float',
      'メニュー名の味付けワードが、この日数未満の間隔で別の食事にも出たら確認アラート（昼=0日・夜=0.5日で計算。3＝3日。0にすると見ない）'),
+    ('だしの使いすぎアラートの品数', '数値', 'DASHI_ALERT_MIN_DISHES', 'int',
+     '1食（昼/夜は別）で、和風だしを使う料理がこの品数以上あると確認アラート（4＝5品中4品以上。0にすると見ない）'),
     ('No.8 味付けワード（メニュー名が被るとNG）', 'キーワード', 'FLAVOR_NAME_WORDS', 'words',
      'メニュー名の単語は、この一覧に限らず全て見る。ここに書いた言葉（醤油・和風・味噌など）は、漢字の連なりの中にあっても必ず単語として取り出す（取りこぼし防止用）'),
     ('No.8 メニュー名の重複で見ない言葉（料理名・食材など）', 'キーワード', 'NAME_DUP_IGNORE_WORDS', 'words',
@@ -6096,6 +6141,8 @@ SETTINGS_SPEC = [
      'メニュー名（☆より前）にこの言葉（煮・あん・とろみ）がある、片栗粉を使った料理を、とろみの煮物として数える。名前に無くても、副菜1・副菜2・サラダで食材に水を使う片栗粉の料理は数える'),
     ('1食で被らない方がよい食材の仲間（確認アラート）', '言葉の一覧', 'FAMILY_ALERT_GROUPS', 'wordgroups',
      '1行に1グループ。「赤しそ系=瀬戸むらさき=梅ダレ=梅だれ」の形（先頭の「◯◯系」はグループの名前）。商品名にこれらの言葉がある別々の食材が、同じ食事の別の料理に使われていたら、違反ではなく確認アラート（【食材の仲間の被り】）に出す'),
+    ('だしの使いすぎアラートで数える食材の言葉', '言葉の一覧', 'DASHI_ALERT_WORDS', 'words',
+     '商品名にこの言葉（和風だし）がある食材を使った料理を、1食の中で数える。上の数値（品数）以上で確認アラート【だしの使いすぎ】'),
     ('No.39 昼夜で続けない主菜の商材の言葉', '言葉の一覧', 'MAIN_REPEAT_WORDS', 'words',
      'メイン・サブメインの料理名にこの言葉（ハンバーグなど）があり、同じ日の昼→夜、夜→翌日昼で続くと違反にする。唐揚げ・カツなどを足せば、同じ見方になる'),
     ('No.39 上の言葉から除く言葉（別の商材として扱う）', '言葉の一覧', 'MAIN_REPEAT_EXCLUDE', 'words',
