@@ -223,6 +223,15 @@ VEG_FLEXIBLE_IDS = [
 # シートの注記『※メニュー名に記載がある場合は倍の日数を空ける』＝半日(0.5)の倍で1日。0にすると見ない（担当者指摘・2026/11）
 FLEX_TIER_NAMED_DAYS = 1.0
 
+# 「連続OK(昼･昼、夜･夜)※メニュー名に記載がない場合 半日空いている」階層（インゲン・小松菜など）：
+# 昼→翌日昼・夜→翌日夜はOK（開始から1日）。昼→夜（同日）・夜→翌日昼の続けて使うのはNG（担当者指摘・2026/12）。
+# メニュー名に野菜名が入るときは『半日空ける』の倍＝1日空ける（開始から1.5日。シートにキャベツの例『昼に使用したら翌日の夜から』あり。
+# 日数の指定が無い野菜は、この倍ルールに合わせた仮置き）。
+CONSEC_TIER_BASE_DAYS = 1.0
+CONSEC_TIER_NAMED_DAYS = 1.5
+# 昼夜どちらの連続もOKな階層（昼･夜、夜･昼使用可能）の商品ID。No.30違反時の『代わりの野菜』候補に使う
+VEG_FREE_IDS = [3001891, 3002435, 3001871, 3002300, 3002403, 3001844, 3002158, 3000096]
+
 VEG_TIER_MASTER = [
     # 1.5日空けばOK階層。ユーザー確認済み：この階層はメニュー名に記載があっても2倍にせず
     # 常に1.5日でよい（doubled_days も 1.5 にしてある）。
@@ -279,6 +288,7 @@ _VEG_TIER_MASTER_DEFAULT = list(VEG_TIER_MASTER)   # シートが読めないと
 VEG_TIER_ID_ALIASES_BUILTIN = {
     3002349: (3002349, 3000071),   # ほうれん草。3000071=自然解凍 ほうれん草 ファーストシダーズ（担当者確認・2026/11）
     3002371: (3002371, 3000094),   # オクラ。3000094=【自然解凍】オクラスライスIQF 青山（担当者指摘・2026/11）
+    3002303: (3002303, 3000097, 3000914),   # インゲンカット。3002303=要加熱、3000097=自然解凍、3000914=シート17行目の冷凍インゲン（同じインゲン・担当者指摘・2026/12：2/22夜→2/23昼）
 }
 
 
@@ -313,8 +323,12 @@ def _veg_tier_clean_name(name):
 def _classify_veg_tier_header(text):
     """見出し行の文章から階層を決める。(kind, base_days, doubled_days) または None。kind='flex'/'days'。"""
     t = _nfkc(str(text))
-    if re.search(r'昼・夜.*夜・昼使用可能', t) or '連続OK' in t:
-        return ('flex', None, None)
+    if re.search(r'昼・夜.*夜・昼使用可能', t):
+        return ('flex', None, None)       # 昼→夜・夜→昼の連続もOK（メニュー名に入るときだけ半日の倍＝1日）
+    if '連続OK' in t:
+        # 「連続OK(昼･昼、夜･夜)」＝昼→翌日昼、夜→翌日夜はOK。昼→夜（同日）・夜→翌日昼の続けて使うのはNG
+        # （担当者指摘・2026/12：インゲンが22日夜→23日昼で連続）。メニュー名に入るときはその倍。
+        return ('consec', None, None)
     m = re.search(r'(\d+(?:\.\d+)?)日空けばOK', t)
     if not m:
         return None
@@ -358,30 +372,42 @@ def parse_veg_tier_rows(rows):
         core = re.sub(r'\s*\d[\d.\-]*\s*(?:kg|g|ｇ|㎏|個|枚|切|cm|mm|ml|l|L|本|袋)\S*', '', _veg_tier_clean_name(name)).strip()
         return (core or _veg_tier_clean_name(name),)
 
-    entries, flex = [], set()
+    entries, flex, free = [], set(), set()
+    _seen_flex_ids = set()
     for t in tiers:
-        if t['kind'] == 'flex':
+        if t['kind'] in ('flex', 'consec'):
+            _consec = t['kind'] == 'consec'
+            _base = CONSEC_TIER_BASE_DAYS if _consec else 0.5
+            _named = CONSEC_TIER_NAMED_DAYS if _consec else FLEX_TIER_NAMED_DAYS
             for pid, _n, note in t['items']:
                 if pid is None:
                     continue
                 ids = _veg_alias_ids(pid)
                 flex |= ids
+                _dup = tuple(sorted(ids)) in _seen_flex_ids   # 同じ商品（別IDも含む）が2行に載っているときは1回だけ判定
+                _seen_flex_ids.add(tuple(sorted(ids)))
+                if not _consec:
+                    free |= ids       # 連続使用も自由な野菜（No.30の『代わりの野菜』候補はこちらだけ）
                 # 注記で「メニュー名に入る（添え）場合は◯日空ける」とあれば、その野菜だけ条件つきで判定する
                 #   ・「間◯日空けてから使用」＝間に◯日（昼→翌日の夜が1.5日。◯＋0.5日）／「◯日空ける」＝◯日
                 #   ・メニュー名に入っていない場合は制約なし（半日空いていればOK）
+                if _dup:
+                    continue
                 mg = re.search(r'間(\d+(?:\.\d+)?)日空けて', note)
                 md = re.search(r'(\d+(?:\.\d+)?)日空ける', note)
                 req = float(mg.group(1)) + 0.5 if mg else (float(md.group(1)) if md else None)
                 if req:
                     kind = 'sozoe' if '添え' in note else ('named' if 'メニュー名' in note else None)
-                    entries.append(('id', tuple(sorted(ids)), _kw(_n), 0.5 if kind else req, req, False,
+                    entries.append(('id', tuple(sorted(ids)), _kw(_n), _base if (kind or _consec) else req, req, False,
                                     _veg_tier_clean_name(_n) + ('（添えのとき）' if kind == 'sozoe' else
                                                                  '（メニュー名記載のとき）' if kind else ''), kind))
-                elif FLEX_TIER_NAMED_DAYS:
-                    # 「連続OK ※メニュー名に記載がない場合」の階層：メニュー名に野菜名が入っている（前回・今回とも）ときは、
-                    # 倍の日数（半日の倍＝1日）空ける（担当者指摘・2026/11：「しらすとほうれん草のサラダ」はほうれん草が名前に入る）
-                    entries.append(('id', tuple(sorted(ids)), _kw(_n), 0.5, float(FLEX_TIER_NAMED_DAYS), False,
-                                    _veg_tier_clean_name(_n) + '（メニュー名記載のとき）', 'named'))
+                elif _named or _consec:
+                    # 昼夜使用可能の階層：メニュー名に野菜名が入っている（前回・今回とも）ときは、倍の日数（半日の倍＝1日）空ける
+                    # （担当者指摘・2026/11：「しらすとほうれん草のサラダ」はほうれん草が名前に入る）。
+                    # 連続OKの階層（昼昼・夜夜のみOK）：基本は開始から1日（昼→夜・夜→昼の続けては不可）、メニュー名記載のときは1.5日。
+                    entries.append(('id', tuple(sorted(ids)), _kw(_n), _base, float(_named), False,
+                                    _veg_tier_clean_name(_n) + ('（連続OK階層）' if _consec else '（メニュー名記載のとき）'),
+                                    None if _consec else 'named'))
             continue
         name_only = {}
         for pid, name, _note in t['items']:
@@ -413,6 +439,7 @@ def parse_veg_tier_rows(rows):
             _lab = canon[0] + '系（' + '／'.join(dict.fromkeys(re.sub(r'\s*\d[\d.\-]*\s*(?:kg|g|ｇ|㎏|個|枚|切|cm|mm).*$', '', _veg_tier_clean_name(x))[:14] for x in g['texts'])) + '）'
             entries.append(('veg', (canon, tuple(sorted(g['ids']))), canon, t['base'], t['doubled'],
                             False, _lab))
+    globals()['_VEG_FREE_IDS_PARSED'] = set(free)
     return entries, flex, notes
 
 
@@ -440,6 +467,7 @@ def apply_veg_tier(path):
     g['VEG_TIER_MASTER'] = entries
     if flex:
         g['VEG_FLEXIBLE_IDS'] = sorted(flex)
+    g['VEG_FREE_IDS'] = sorted(g.get('_VEG_FREE_IDS_PARSED') or flex)
     out = [('注意', n) for n in notes]
     out.append(('情報', f'野菜の使用間隔（No.30）：シートから読み込みました（判定対象{len(entries)}品目・'
                         f'間隔の制約がほぼ無い商品{len(flex)}件）'))
@@ -4984,7 +5012,7 @@ def check_rule30(data):
             required = doubled_days if named_both else base_days
             if gap < required:
                 # 代替え案はレシピ名で出す：当該野菜を使わず、間隔制約の緩い野菜を使うメニュー
-                flex = set(VEG_FLEXIBLE_IDS)
+                flex = set(VEG_FREE_IDS)
 
                 def _flex_recipe(n, _pid=(_pid_set(key) if match_type == 'id' else None), _kws=name_kws):
                     if _pid is not None:
