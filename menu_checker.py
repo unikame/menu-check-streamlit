@@ -563,6 +563,10 @@ PRODUCT_ID_ALIASES = {
 FRAME_CATEGORIES = ('メイン', 'サブ', '副菜', 'サラダ')
 # No.27にはシートに載らない商材（備考にだけ書かれている）が1つあるため、コード側に残す。
 # (商品ID or None, 名前に含むキーワード, 月内の最低使用回数, 枠)
+# 「平日に◯回は入れる」を、平日（月〜金の祝日扱いでない日）の昼・夜だけで数える★商材の商品ID（担当者回答・2026/12：
+# 2/27(土)夜の八幡巻。2/12(金)夜と合わせて2回あるが、土日祝は数えず、平日に2回必要）。
+# ここに無い★商材は、従来どおり土日祝・昼夜すべて数える。設定シート「商品ID例外」で編集できる。
+FD_QUOTA_WEEKDAY_ONLY_IDS = [3001155]   # 3001155=チキン八幡巻
 FD_QUOTA_EXTRA = [
     (None, '魚弁当', 1, 'サブ'),
 ]
@@ -5151,6 +5155,8 @@ def check_rule27(data):
         entries += list(FD_QUOTA_EXTRA)
         for pid, kw, min_count, waku in entries:
             used_set = set()
+            skipped_set = set()   # 平日だけ数える商材で、数えなかった土日祝の使用
+            wk_only = pid is not None and bool(_pid_set(pid) & set(FD_QUOTA_WEEKDAY_ONLY_IDS))
             for d in dr:
                 if d.month != month:
                     continue
@@ -5168,11 +5174,29 @@ def check_rule27(data):
                             sub['レシピ名'].astype(str).str.contains(kw, na=False).any()
                     if hit:
                         # 同じ日の昼と夜は別々に1回ずつ数える（(日付, 昼夜)を1回分とする）
-                        used_set.add((d, slot_label))
+                        if wk_only and not _is_workday(d):
+                            skipped_set.add((d, slot_label))
+                        else:
+                            used_set.add((d, slot_label))
             used = sorted(used_set, key=lambda x: (x[0], x[1] != '昼'))
             cnt = len(used)
             if cnt < min_count:
                 used_txt = '／'.join(f'{u.strftime("%-m/%-d")}({WD_JP[u.weekday()]}){sl}' for u, sl in used) or 'なし'
+                if wk_only:
+                    skipped = sorted(skipped_set, key=lambda x: (x[0], x[1] != '昼'))
+                    sk_txt = '／'.join(f'{u.strftime("%-m/%-d")}({WD_JP[u.weekday()]}){sl}' for u, sl in skipped)
+                    viol.append({
+                        '日付': f'{month}月(月次)', '曜日': '昼夜', 'No': 27,
+                        'ルール': f'★商材の月内使用回数クオータ未達（平日のみ数える）：{waku}「{kw}」',
+                        '該当箇所': f'{month}月 全体（平日の昼・夜だけ対象。平日の使用: {used_txt}）'
+                                    + (f'／数えない土日祝の使用: {sk_txt}' if sk_txt else ''),
+                        '理由': f'平日の使用が{cnt}回のみ（平日に月{min_count}回以上必要。昼と夜は別々に数え、土日祝は数えない）'
+                                '※日単位ではなく月単位の集計',
+                        '修正提案': (f'{sk_txt}の「{kw}」を平日に移動する、または' if sk_txt else '')
+                                    + f'平日の昼または夜に「{kw}」をあと{min_count - cnt}回追加する',
+                        '重要度': '中（FDメニュールール準拠）',
+                    })
+                    continue
                 viol.append({
                     '日付': f'{month}月(月次)', '曜日': '昼夜', 'No': 27,
                     'ルール': f'★商材の月内使用回数クオータ未達：{waku}「{kw}」',
@@ -5965,6 +5989,8 @@ SETTINGS_SPEC = [
      'No.17の「赤」の色として数える商品ID（人参入りなど）'),
     ('間隔の制約がほぼ無い野菜の商品ID', '商品ID例外', 'VEG_FLEXIBLE_IDS', 'ids',
      '昼夜連続でも使える野菜の商品ID（No.30の判定対象から外す）'),
+    ('No.27 平日だけ数える★商材の商品ID', '商品ID例外', 'FD_QUOTA_WEEKDAY_ONLY_IDS', 'ids',
+     '「平日に◯回は入れる」を、平日（祝日扱いを除く月〜金）の昼・夜だけで数える★商材の商品ID（初期値：八幡巻 3001155）。ここに無い★商材は、土日祝・昼夜すべて数える'),
     ('IDの別名（同じ商品の別ID）', '商品ID例外', 'PRODUCT_ID_ALIASES', 'alias',
      '商品枠のIDと実際に使われているIDが違う商品。「商品枠のID=実際のID」の形で書く'),
     ('No.16 固形とみなすユニット名', 'キーワード', 'SOLID_UNITS', 'words',
