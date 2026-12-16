@@ -59,6 +59,8 @@
   No.32 商品枠クオータ（月ごとの商品枠シート「YY年M月商品枠」・商品ID単位）。
         D列下限/E列上限は月内延べ使用回数で判定、「隔月1回」「3カ月1回」は
         過去メニュー履歴（history_csv_paths・商品ID単位）と比較する周期チェック（参考実装・低重要度）
+  No.39 メイン・サブメインに同じ商材の言葉（ハンバーグなど）が、同じ日の昼→夜、夜→翌日昼で続く（2026/12・担当者指摘で追加）。
+        提案は、変更できる側を、その言葉を使わない自然解凍メニューに変える案
   No.37 1食内（昼/夜別）で大豆・豆腐系（SOY_KW）のレシピが複数使用（2026/10・ユーザー報告で追加。
         No.6は食材単位の重複しか見ないため、系統が同じ大豆・豆腐系の重複は検出できなかった）
 
@@ -2813,6 +2815,8 @@ def _apply_flyer_note(combined, data):
     def _fix(row):
         sug = row.get('修正提案')
         if not isinstance(sug, str) or FLYER_NOTE in sug or '変更不可' in sug:
+            return sug
+        if str(row.get('No')) == '39':   # No.39は、変更できる側を提案するので、チラシの注記は付けない
             return sug
         m = re.match(r'^(\d{1,2})/(\d{1,2})$', str(row.get('日付', '')))
         if not m:
@@ -5591,6 +5595,87 @@ def _seasoning_alerts(data):
             data.master_checks.append(('注意', f'{label}の確認アラートの途中でエラーが出ました（{ex}）'))
 
 
+# ---------------------------------------------------------------------------
+# No.39 主菜の同じ商材（ハンバーグなど）を昼夜で続けない
+#   担当者指摘（2026/12）：2/14 昼メイン「牛タン入りハンバーグ」・夜メイン「仙台牛入りハンバーグ」。
+#   昼がハンバーグ商材のため、夜はハンバーグ以外の商材（自然解凍メニュー）に変更が必要。
+#   見る範囲：メイン・サブメインの料理名（☆より前）に言葉があるもの。
+#   見る期間：同じ日の昼→夜、夜→翌日の昼。
+# ---------------------------------------------------------------------------
+MAIN_REPEAT_WORDS = ['ハンバーグ']
+MAIN_REPEAT_EXCLUDE = ['豆腐ハンバーグ']
+
+
+def _main_repeat_hits(name):
+    """料理名（☆より前）に MAIN_REPEAT_WORDS の言葉があれば、その言葉の一覧を返す。
+    MAIN_REPEAT_EXCLUDE の言葉（豆腐ハンバーグなど、別の商材として扱うもの）は、先に取り除いてから見る。"""
+    head = _nfkc(str(name)).split('\u2606')[0]
+    for ex in MAIN_REPEAT_EXCLUDE:
+        ex = _nfkc(str(ex)).strip()
+        if ex:
+            head = head.replace(ex, '')
+    return [w for w in dict.fromkeys(_nfkc(str(x)).strip() for x in MAIN_REPEAT_WORDS) if w and w in head]
+
+
+def check_rule39(data):
+    """No.39: メイン・サブメインに同じ商材の言葉（ハンバーグなど）が、昼→夜（同じ日）、夜→翌日昼で続く。
+    修正提案は、変更できる側（_pick_change_target）の料理を、その言葉を使わない自然解凍のメニューに変える案。"""
+    if not data.rows or not MAIN_REPEAT_WORDS:
+        return pd.DataFrame()
+    meals = {}
+    for (d, wd, slot, pos, name) in data.rows:
+        if pos not in ('メイン', 'サブ') or slot not in ('昼', '夜'):
+            continue
+        for w in _main_repeat_hits(name):
+            meals.setdefault((d, slot), {}).setdefault(w, []).append((pos, name))
+    out = []
+    dates = sorted({k[0] for k in meals})
+    for d in dates:
+        pairs = [((d, '昼'), (d, '夜'))]
+        nxt = d + datetime.timedelta(days=1)
+        pairs.append(((d, '夜'), (nxt, '昼')))
+        for k0, k1 in pairs:
+            m0, m1 = meals.get(k0), meals.get(k1)
+            if not m0 or not m1:
+                continue
+            for w in m0:
+                if w not in m1:
+                    continue
+                (p0, n0), (p1, n1) = m0[w][0], m1[w][0]
+                (d0, s0), (d1, s1) = k0, k1
+                side = _pick_change_target((d0, s0, p0), (d1, s1, p1))
+                if side is None:
+                    suggestion = _both_fixed_text((d0, s0, n0), (d1, s1, n1))
+                else:
+                    td, ts, tp, tn, on = (d0, s0, p0, n0, n1) if side == 'prev' else (d1, s1, p1, n1, n0)
+                    tgt = f'{td.strftime("%-m/%-d")}({WD_JP[td.weekday()]}){ts}'
+
+                    def _thaw_ok(n):
+                        return (not _main_repeat_hits(n)) and (_recipe_has(data, n, '自然解凍') or _is_natural_thaw_recipe(data, n))
+
+                    def _plain_ok(n):
+                        return not _main_repeat_hits(n)
+                    cand, _same = _recipe_replacement2(data, td, ok=_thaw_ok, exclude={tn, on},
+                                                       position=tp, meal=(ts, tn))
+                    if cand:
+                        suggestion = f'{tgt}の{tp}「{tn[:18]}」を、{w}以外の商材の自然解凍メニュー「{cand[:26]}」に変更'
+                    else:
+                        cand, _same = _recipe_replacement2(data, td, ok=_plain_ok, exclude={tn, on},
+                                                           position=tp, meal=(ts, tn))
+                        if cand:
+                            suggestion = f'{tgt}の{tp}「{tn[:18]}」を、{w}以外の商材のメニュー「{cand[:26]}」（自然解凍のメニューが望ましい）に変更'
+                        else:
+                            suggestion = f'{tgt}の{tp}を、{w}以外の商材の自然解凍メニューに変更'
+                out.append({
+                    '日付': d1.strftime('%-m/%-d'), '曜日': WD_JP[d1.weekday()], 'No': 39,
+                    'ルール': '同じ主菜の商材（ハンバーグなど）が昼夜で続く',
+                    '該当箇所': f'[{s1}] {p1}:{n1[:20]} ← 前の食事 {d0.strftime("%-m/%-d")} {s0} {p0}:{n0[:18]}',
+                    '理由': f'「{w}」の商材が、{d0.strftime("%-m/%-d")}{s0}と{d1.strftime("%-m/%-d")}{s1}で続いている',
+                    '修正提案': suggestion, '重要度': '高',
+                })
+    return pd.DataFrame(out)
+
+
 ALL_RULES = [
     ('No.1 メイン/サブ商材1週間ルール（酷似商材含む）', check_rule1),
     # ('No.2 メイン/サブ見た目酷似1週間+月2回ルール', check_rule2),  # ユーザー指示によりいったん無効化（商品IDが異なる場合は検出しない方針）
@@ -5623,6 +5708,7 @@ ALL_RULES = [
     ('No.31 マッシュ系同日重複', check_rule31),
     ('No.32 商品枠クオータ（月ごとの商品枠シート）', check_rule32),
     ('No.37 1食内で大豆・豆腐系レシピが複数使用', check_rule37),
+    ('No.39 主菜の同じ商材（ハンバーグなど）を昼夜で続けない', check_rule39),
 ]
 
 
@@ -5792,6 +5878,10 @@ SETTINGS_SPEC = [
      '「同じ調味料が1食で2品以上」のアラートで、数えない調味料。商品名にこの言葉があれば数えない（塩・砂糖・だしなど毎食使うもの）。上の「基礎調味料の言葉」とは別の、もっと狭い一覧'),
     ('基礎野菜の言葉', '言葉の一覧', 'BASE_VEG_KW', 'words',
      '下ごしらえ済みの定番野菜（白ネギ・玉ねぎ・人参など）の言葉'),
+    ('No.39 昼夜で続けない主菜の商材の言葉', '言葉の一覧', 'MAIN_REPEAT_WORDS', 'words',
+     'メイン・サブメインの料理名にこの言葉（ハンバーグなど）があり、同じ日の昼→夜、夜→翌日昼で続くと違反にする。唐揚げ・カツなどを足せば、同じ見方になる'),
+    ('No.39 上の言葉から除く言葉（別の商材として扱う）', '言葉の一覧', 'MAIN_REPEAT_EXCLUDE', 'words',
+     '上の言葉を含んでいても、別の商材として扱う言葉（豆腐ハンバーグなど）。料理名からこの言葉を取り除いてから見る'),
     ('大豆・豆腐系の言葉', '言葉の一覧', 'SOY_KW', 'words',
      'No.7（昼夜で半日空ける）・No.37（1食に複数使わない）で大豆・豆腐系として扱う言葉'),
     ('魚メニューの言葉', '言葉の一覧', 'FISH_KW', 'words',
@@ -6449,6 +6539,7 @@ RULE_NAME_JP = {
     28: '本日の魚料理は夜（平日換算2回以上）', 29: 'おまかせ月2回以上', 30: '野菜の使用間隔',
     31: 'マッシュ系同日重複', 32: '商品枠クオータ（月ごとの商品枠シート）', 36: 'コロッケとクリームコロッケ',
     37: '1食内で大豆・豆腐系レシピが複数使用', 38: '葉物＋バターの炒め物の間隔',
+    39: '主菜の同じ商材（ハンバーグなど）を昼夜で続けない',
 }
 
 
