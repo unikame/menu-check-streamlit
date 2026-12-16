@@ -2037,7 +2037,7 @@ VEG_NAME_CONFLICT_DAYS = 1   # 『連日』＝当日のもう一方の食事＋�
 
 def _name_veg_set(name):
     """レシピ名に含まれる野菜名（正規名）の集合。"""
-    n = _nfkc(str(name))
+    n = _nfkc(str(name)).replace('葉大根', '大根葉')   # 葉大根＝大根葉の別表記（商品名『自然解凍大根葉(葉大根)』）。大根とは別の食材
     out = set()
     for c, rx in _NAME_VEG_RE:
         ex = _NAME_VEG_EXCL_RE.get(c)
@@ -3884,8 +3884,29 @@ def check_rule6(data):
                 # （2品以上に同じ野菜を使えない。担当者回答・2026/11）。
                 prod_recipes.setdefault(prod, set()).add(recipe)
                 raw_by_norm.setdefault(recipe, str(r['レシピ名']))
+            # 同じ野菜の別商品（例：七味もやし／もやし、要加熱／自然解凍の小松菜）は『同じ食材』として1つにまとめる
+            # （担当者指摘・2026/12：2/23昼 副菜1『小松菜と豆もやしのナムル』の七味もやし × 副菜2『あさり入りピーマンのオイスター炒め』のもやし）。
+            # 商品名から野菜が1つに決まる商品だけが対象。しょうが・大葉（調味料的に使う）は対象外。
+            fam = {}
+            for prod in prod_recipes:
+                cv = _name_veg_set(prod) - set(NAME_VEG_ADJ_EXCLUDE)
+                if len(cv) == 1:
+                    fam.setdefault(next(iter(cv)), []).append(prod)
+            fam_members = {}
+            for cv, plist in fam.items():
+                if len(plist) >= 2:
+                    union = set().union(*[prod_recipes[x] for x in plist])
+                    # すでにメニュー名の野菜名の被り（下のcheck_rule6_name_veg）で出る組み合わせ（2品以上のメニュー名に同じ野菜名）は二重に出さない
+                    _in_names = [rn for rn in union if cv in _grouped_veg_set(raw_by_norm.get(rn, rn))]
+                    if len(union) >= 2 and len(_in_names) < 2:
+                        lab = f'{cv}系（' + '／'.join(re.sub(r'\s*\d[\d.\-]*\s*(?:kg|g|k|ｇ|㎏|個|枚|切|cm|mm).*$', '', _veg_tier_clean_name(x))[:10] for x in sorted(plist)) + '）'
+                        for x in plist:
+                            prod_recipes.pop(x)
+                        prod_recipes[lab] = union
+                        fam_members[lab] = set(plist)
             for prod, recipes in prod_recipes.items():
                 if len(recipes) >= 2:
+                    _members = fam_members.get(prod, {prod})
                     # 代替え案はレシピ名で出す：その食材を使っていない別レシピ。
                     # 重複している各レシピについて、そのレシピと同じ枠（メイン/サブ/副菜1/副菜2/サラダ）で
                     # 使われた実績があり、同じ食事の他レシピと食材被り・固形3種・カレー被りしない候補を
@@ -3899,7 +3920,8 @@ def check_rule6(data):
                     parts = []
                     for rn in sorted(raws, key=_pos_idx):
                         cand = _recipe_replacement(
-                            data, d, ok=lambda n, _p=prod: _p not in _recipe_products(data).get(n, ()),
+                            data, d, ok=lambda n, _m=_members, _rn=rn: (not (_m & set(_recipe_products(data).get(n, ())))
+                                                           and not (_grouped_veg_set(n) & set().union(*[_grouped_veg_set(x) for x in (meal_names - {_rn})]))),
                             exclude=set(recipes) | set(raws),
                             position=_pos_on(data, d, meal, rn),
                             avoid_with=meal_names - {rn}, meal=(meal, rn))
