@@ -59,6 +59,8 @@
   No.32 商品枠クオータ（月ごとの商品枠シート「YY年M月商品枠」・商品ID単位）。
         D列下限/E列上限は月内延べ使用回数で判定、「隔月1回」「3カ月1回」は
         過去メニュー履歴（history_csv_paths・商品ID単位）と比較する周期チェック（参考実装・低重要度）
+  No.40 同じ食事に、片栗粉でとろみの付いた煮物（副菜1・副菜2・サブ・サラダ）が2品以上（2026/12・担当者指摘で追加。2/27昼のカレーボール×かぶとチンゲン菜のコンソメ煮）。
+        とろみの煮物＝片栗粉を使い、かつメニュー名に煮・あん・とろみが入る、または副菜で食材に水を使う。提案は、片栗粉を使わない同じ枠のメニュー
   No.39 メイン・サブメインに同じ商材の言葉（ハンバーグなど）が、同じ日の昼→夜、夜→翌日昼で続く（2026/12・担当者指摘で追加）。
         提案は、変更できる側を、その言葉を使わない自然解凍メニューに変える案
   No.37 1食内（昼/夜別）で大豆・豆腐系（SOY_KW）のレシピが複数使用（2026/10・ユーザー報告で追加。
@@ -2844,7 +2846,7 @@ def _apply_flyer_note(combined, data):
         sug = row.get('修正提案')
         if not isinstance(sug, str) or FLYER_NOTE in sug or '変更不可' in sug:
             return sug
-        if str(row.get('No')) == '39':   # No.39は、変更できる側を提案するので、チラシの注記は付けない
+        if str(row.get('No')) in ('39', '40'):   # No.39は、変更できる側を提案するので、チラシの注記は付けない
             return sug
         m = re.match(r'^(\d{1,2})/(\d{1,2})$', str(row.get('日付', '')))
         if not m:
@@ -5726,6 +5728,80 @@ def check_rule39(data):
     return pd.DataFrame(out)
 
 
+# ---------------------------------------------------------------------------
+# No.40 片栗粉でとろみをつけた煮物を、1食に2品以上入れない
+#   担当者指摘（2026/12）：2/27昼 副菜1「カレーボール ☆高齢者」×副菜2「かぶとチンゲン菜のコンソメ煮」。
+#   どちらも理研コンソメ＋片栗粉の煮物（調味が被る。副菜1が『カレーボール煮☆和風』で調味が違っても、
+#   片栗粉でとろみの付いた煮物が2品になるので、どちらか変更が必要）。
+#   とろみの煮物＝①食材に片栗粉（THICKENER_WORDS）を使い、かつ ②メニュー名に煮物・あんの言葉（SIMMER_NAME_WORDS）が入る、
+#   または食材に水（水溶きの汁気）を使う。見る枠＝副菜1・副菜2・サブ・サラダ（メインは見ない・担当者回答2026/12）。
+# ---------------------------------------------------------------------------
+THICKENER_WORDS = ['片栗粉']
+SIMMER_NAME_WORDS = ['煮', 'あん', 'とろみ']
+THICKENED_POSITIONS = ('サブ', '副菜1', '副菜2', 'サラダ')
+
+
+def _is_water_item(nm):
+    return _nfkc(str(nm)).strip() in ('水', 'お湯', '湯')
+
+
+def _thickened_simmer_recipes(data, d, slot):
+    """その食事（昼/夜）の、片栗粉でとろみの付いた煮物のレシピ名（生の名前）→枠 の辞書。"""
+    df = data.day_csv.get((d.month, slot)) if data.day_csv else None
+    if df is None:
+        return {}
+    sub = df[(df['md'] == (d.month, d.day)) & (~df['レシピ名'].astype(str).str.contains('備品', na=False))]
+    if not len(sub):
+        return {}
+    th = [_nfkc(w) for w in THICKENER_WORDS if str(w).strip()]
+    sw = [_nfkc(w) for w in SIMMER_NAME_WORDS if str(w).strip()]
+    out = {}
+    for rn, g in sub.groupby('レシピ名'):
+        names = [str(x) for x in g['商品名']]
+        if not any(any(t in _nfkc(n) for t in th) for n in names):
+            continue
+        head = _nfkc(str(rn)).split('\u2606')[0]
+        pos = _pos_on(data, d, slot, rn)
+        if pos not in THICKENED_POSITIONS:
+            continue
+        # 名前に煮・あんなどが無くても、副菜（副菜1・副菜2・サラダ）で食材に水を使う片栗粉の料理は、汁気のあるとろみの煮物とみなす
+        # （例：カレーボール ☆高齢者）。サブは、肉・魚のソース（豆腐ステーキの味噌だれなど）にも水と片栗粉を使うため、名前で見る
+        if not (any(w in head for w in sw) or (pos != 'サブ' and any(_is_water_item(n) for n in names))):
+            continue
+        out[str(rn)] = pos
+    return out
+
+
+def check_rule40(data):
+    """No.40: 同じ食事（昼/夜は別）に、片栗粉でとろみの付いた煮物が2品以上。"""
+    if not data.day_csv:
+        return pd.DataFrame()
+    out = []
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            hit = _thickened_simmer_recipes(data, d, slot)
+            if len(hit) < 2:
+                continue
+            ordered = sorted(hit.items(), key=lambda kv: POS_ORDER_5.index(kv[1]) if kv[1] in POS_ORDER_5 else 9)
+            meal_names = raw_dish_names_slot(data, d, slot)
+            parts = []
+            for rn, pos in ordered:
+                cand = _recipe_replacement(
+                    data, d, ok=lambda n: not _recipe_has(data, n, '片栗粉'),
+                    exclude=set(hit) | {rn}, position=pos, avoid_with=meal_names - {rn}, meal=(slot, rn))
+                parts.append(f'{pos}「{_nfkc(rn).split(chr(0x2606))[0][:16]}」→「{cand[:22]}」' if cand
+                             else f'{pos}「{_nfkc(rn).split(chr(0x2606))[0][:16]}」→（候補なし）')
+            out.append({
+                '日付': d.strftime('%-m/%-d'), '曜日': f'{slot}/{WD_JP[d.weekday()]}', 'No': 40,
+                'ルール': '片栗粉でとろみの付いた煮物が1食に2品以上',
+                '該当箇所': f'[{slot}] ' + ' / '.join(f'{pos}:{_nfkc(rn).split(chr(0x2606))[0][:20]}' for rn, pos in ordered),
+                '理由': f'片栗粉を使った煮物（とろみ）が{len(hit)}品（調味が違っても、とろみの煮物は1食に1品まで）',
+                '修正提案': 'いずれか一方を、片栗粉を使わないメニューに変更：' + ' / '.join(parts),
+                '重要度': '中',
+            })
+    return pd.DataFrame(out)
+
+
 ALL_RULES = [
     ('No.1 メイン/サブ商材1週間ルール（酷似商材含む）', check_rule1),
     # ('No.2 メイン/サブ見た目酷似1週間+月2回ルール', check_rule2),  # ユーザー指示によりいったん無効化（商品IDが異なる場合は検出しない方針）
@@ -5759,6 +5835,7 @@ ALL_RULES = [
     ('No.32 商品枠クオータ（月ごとの商品枠シート）', check_rule32),
     ('No.37 1食内で大豆・豆腐系レシピが複数使用', check_rule37),
     ('No.39 主菜の同じ商材（ハンバーグなど）を昼夜で続けない', check_rule39),
+    ('No.40 片栗粉のとろみ煮物は1食に1品まで', check_rule40),
 ]
 
 
@@ -5928,6 +6005,10 @@ SETTINGS_SPEC = [
      '「同じ調味料が1食で2品以上」のアラートで、数えない調味料。商品名にこの言葉があれば数えない（塩・砂糖・だしなど毎食使うもの）。上の「基礎調味料の言葉」とは別の、もっと狭い一覧'),
     ('基礎野菜の言葉', '言葉の一覧', 'BASE_VEG_KW', 'words',
      '下ごしらえ済みの定番野菜（白ネギ・玉ねぎ・人参など）の言葉'),
+    ('No.40 とろみに数える食材の言葉', '言葉の一覧', 'THICKENER_WORDS', 'words',
+     '食材（商品名）にこの言葉（片栗粉）を使った料理を、とろみの料理として数える。同じ食事に煮物のとろみ料理が2品以上でNG（No.40）'),
+    ('No.40 煮物・あんとして数えるメニュー名の言葉', '言葉の一覧', 'SIMMER_NAME_WORDS', 'words',
+     'メニュー名（☆より前）にこの言葉（煮・あん・とろみ）がある、片栗粉を使った料理を、とろみの煮物として数える。名前に無くても、副菜1・副菜2・サラダで食材に水を使う片栗粉の料理は数える'),
     ('No.39 昼夜で続けない主菜の商材の言葉', '言葉の一覧', 'MAIN_REPEAT_WORDS', 'words',
      'メイン・サブメインの料理名にこの言葉（ハンバーグなど）があり、同じ日の昼→夜、夜→翌日昼で続くと違反にする。唐揚げ・カツなどを足せば、同じ見方になる'),
     ('No.39 上の言葉から除く言葉（別の商材として扱う）', '言葉の一覧', 'MAIN_REPEAT_EXCLUDE', 'words',
@@ -6590,6 +6671,7 @@ RULE_NAME_JP = {
     31: 'マッシュ系同日重複', 32: '商品枠クオータ（月ごとの商品枠シート）', 36: 'コロッケとクリームコロッケ',
     37: '1食内で大豆・豆腐系レシピが複数使用', 38: '葉物＋バターの炒め物の間隔',
     39: '主菜の同じ商材（ハンバーグなど）を昼夜で続けない',
+    40: '片栗粉でとろみの付いた煮物は1食に1品まで',
 }
 
 
