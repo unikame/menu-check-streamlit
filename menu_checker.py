@@ -5655,6 +5655,64 @@ def _alerts_from_rule(data, fn, tag):
     return list(dict.fromkeys(out))
 
 
+# ---------------------------------------------------------------------------
+# 同じ仲間の食材（赤しそ系など）が1食の中で別々の料理に使われている確認アラート
+#   担当者指摘（2026/12）：2/12夜 副菜2「瀬戸むらさきときゅうりの和風和え」×サラダ「ブロッコリーの梅おかかサラダ」。
+#   瀬戸むらさき・梅ダレはどちらも赤しそ系なので、被らない方が良い（違反ではなく、アラートで報告する）。
+#   商品名にこの言葉を含む食材を、グループごとに見る。同じ商品が2品に使われている場合はNo.6が出すので、ここでは
+#   『別の商品（別の言葉）』どうしが同じ食事の別の料理に入っているときだけ出す。
+#   グループの先頭の言葉が「系」で終わる場合は、グループの名前として使う（例：赤しそ系=瀬戸むらさき=梅ダレ=梅だれ）。
+# ---------------------------------------------------------------------------
+FAMILY_ALERT_GROUPS = {
+    '赤しそ系': ('赤しそ系', '瀬戸むらさき', '梅ダレ', '梅だれ'),
+    '瀬戸むらさき': ('赤しそ系', '瀬戸むらさき', '梅ダレ', '梅だれ'),
+    '梅ダレ': ('赤しそ系', '瀬戸むらさき', '梅ダレ', '梅だれ'),
+    '梅だれ': ('赤しそ系', '瀬戸むらさき', '梅ダレ', '梅だれ'),
+}
+
+
+def _alerts_family_same_meal(data):
+    """同じ仲間の食材（FAMILY_ALERT_GROUPS）の別商品が、1食（昼/夜は別）の別々の料理に使われていたら確認アラート。"""
+    out = []
+    if not data.day_csv:
+        return out
+    groups = []
+    for grp in FAMILY_ALERT_GROUPS.values():
+        if tuple(grp) not in groups:
+            groups.append(tuple(grp))
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            df = data.day_csv.get((d.month, slot))
+            if df is None:
+                continue
+            sub = df[(df['md'] == (d.month, d.day)) & (~df['レシピ名'].astype(str).str.contains('備品', na=False))]
+            if not len(sub):
+                continue
+            for grp in groups:
+                label = grp[0] if str(grp[0]).endswith('系') else '・'.join(grp[:2])
+                words = list(grp[1:]) if str(grp[0]).endswith('系') else list(grp)
+                words = [w for w in dict.fromkeys(_nfkc(str(x)).strip() for x in words) if w]
+                found = {}   # 言葉 -> {レシピ名}
+                for _, r in sub.iterrows():
+                    nm = _nfkc(str(r['商品名']))
+                    qty = r.get('食材数量')
+                    if pd.isna(qty) or qty == 0 or cm.is_noise(nm):
+                        continue
+                    for w in words:
+                        if w in nm:
+                            found.setdefault(w, set()).add(str(r['レシピ名']))
+                            break
+                recipes = set().union(*found.values()) if found else set()
+                if len(found) >= 2 and len(recipes) >= 2:
+                    # 別の言葉（別の商品）が、別の料理に入っているときだけ（同じ料理の中だけなら被りではない）
+                    items = sorted(found.items(), key=lambda kv: kv[0])
+                    if not any(a != b for wa, ra in items for wb, rb in items if wa != wb for a in ra for b in rb):
+                        continue
+                    detail = '、'.join(f'{w}（{"・".join(_short_dish(x) for x in sorted(rs)[:2])}）' for w, rs in items)
+                    out.append(f'【食材の仲間の被り】{_meal_lab(d, slot)}：{label}の食材が別々の料理に使われています：{detail}')
+    return out
+
+
 def _seasoning_alerts(data):
     """調味料・メニュー名の重複を確認アラート（警告）として data.master_checks に追加する。"""
     jobs = [
@@ -5662,6 +5720,7 @@ def _seasoning_alerts(data):
         ('メニュー名の味付けワード', lambda: _alerts_flavor_gap(data)),
         ('食材と調味料の素材被り', lambda: _alerts_from_rule(data, check_rule8, '素材の重複')),
         ('葉物×バターの炒め物', lambda: _alerts_from_rule(data, check_rule38, 'バター×葉物の間隔')),
+        ('同じ仲間の食材（赤しそ系など）', lambda: _alerts_family_same_meal(data)),
     ]
     for label, job in jobs:
         try:
@@ -6035,6 +6094,8 @@ SETTINGS_SPEC = [
      '食材（商品名）にこの言葉（片栗粉）を使った料理を、とろみの料理として数える。同じ食事に煮物のとろみ料理が2品以上でNG（No.40）'),
     ('No.40 煮物・あんとして数えるメニュー名の言葉', '言葉の一覧', 'SIMMER_NAME_WORDS', 'words',
      'メニュー名（☆より前）にこの言葉（煮・あん・とろみ）がある、片栗粉を使った料理を、とろみの煮物として数える。名前に無くても、副菜1・副菜2・サラダで食材に水を使う片栗粉の料理は数える'),
+    ('1食で被らない方がよい食材の仲間（確認アラート）', '言葉の一覧', 'FAMILY_ALERT_GROUPS', 'wordgroups',
+     '1行に1グループ。「赤しそ系=瀬戸むらさき=梅ダレ=梅だれ」の形（先頭の「◯◯系」はグループの名前）。商品名にこれらの言葉がある別々の食材が、同じ食事の別の料理に使われていたら、違反ではなく確認アラート（【食材の仲間の被り】）に出す'),
     ('No.39 昼夜で続けない主菜の商材の言葉', '言葉の一覧', 'MAIN_REPEAT_WORDS', 'words',
      'メイン・サブメインの料理名にこの言葉（ハンバーグなど）があり、同じ日の昼→夜、夜→翌日昼で続くと違反にする。唐揚げ・カツなどを足せば、同じ見方になる'),
     ('No.39 上の言葉から除く言葉（別の商材として扱う）', '言葉の一覧', 'MAIN_REPEAT_EXCLUDE', 'words',
