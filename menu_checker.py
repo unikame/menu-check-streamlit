@@ -5643,6 +5643,29 @@ def _alerts_flavor_gap(data):
     return out
 
 
+def _alerts_flavor_same_meal(data):
+    """メニュー名（食材CSVのレシピ名の☆より前）に同じ単語が、同じ食事（昼/夜は別）の2品以上に出ていたら確認アラート
+    （担当者指摘・2026/12：2/1夜 副菜1「鶏さつまの出汁醤油」×副菜2「オクラと人参の和風醤油和え」で『醤油』、副菜2×サラダ「水菜としば漬けの和風サラダ」で『和風』）。
+    単語の拾い方は、別の食事との重複を見る【メニュー名の重複】と同じ（FLAVOR_NAME_WORDS・NAME_DUP_IGNORE_WORDS）。"""
+    out = []
+    if float(FLAVOR_GAP_DAYS or 0) <= 0:
+        return out
+    listed = list(dict.fromkeys(_nfkc(w) for w in list(FLAVOR_NAME_WORDS) + list(FLAVOR_SAME_MEAL_WORDS) if str(w).strip()))
+    for d in data.date_range:
+        for slot in ('昼', '夜'):
+            names = [n for n in sorted(raw_dish_names_slot(data, d, slot)) if not _is_mixed_rice(n)]
+            if len(names) < 2:
+                continue
+            by_word = {}
+            for n in names:
+                for w in _name_dup_tokens(n, listed):
+                    by_word.setdefault(w, []).append(n)
+            parts = [f'「{w}」：' + '・'.join(_short_dish(n, w) for n in hits[:3]) for w, hits in sorted(by_word.items()) if len(hits) >= 2]
+            if parts:
+                out.append(f'【メニュー名の重複（同じ食事）】{_meal_lab(d, slot)}：同じ言葉が2品以上のメニュー名に入っています（' + '、'.join(parts) + '）')
+    return out
+
+
 def _alerts_from_rule(data, fn, tag):
     """従来の違反チェック（DataFrameを返す関数）の結果を、確認アラートの文章にして返す。"""
     out = []
@@ -5721,6 +5744,7 @@ def _alerts_family_same_meal(data):
 # ---------------------------------------------------------------------------
 DASHI_ALERT_WORDS = ['和風だし']
 DASHI_ALERT_MIN_DISHES = 4
+DASHI_ALERT_SIDES_ALL = 1   # 1＝副菜1・副菜2・サラダの3枠すべてに使っているときもアラート（0で見ない）
 
 
 def _alerts_dashi_same_meal(data):
@@ -5746,12 +5770,20 @@ def _alerts_dashi_same_meal(data):
                     if w in nm:
                         hit.setdefault(w, set()).add(str(r['レシピ名']))
                         break
+            side_recipes = {}   # 副菜1・副菜2・サラダの枠 -> レシピ名
+            for rn in {str(x) for x in sub['レシピ名']}:
+                ps = _pos_on(data, d, slot, rn)
+                if ps in ('副菜1', '副菜2', 'サラダ'):
+                    side_recipes[ps] = rn
             for w, recipes in hit.items():
-                if len(recipes) >= int(DASHI_ALERT_MIN_DISHES):
-                    total = len({str(x) for x in sub['レシピ名']})
+                many = len(recipes) >= int(DASHI_ALERT_MIN_DISHES)
+                # 副菜1・副菜2・サラダの3枠がそろっていて、そのすべてに使っているときも出す（担当者指摘・2/1夜）
+                sides_all = bool(DASHI_ALERT_SIDES_ALL) and len(side_recipes) == 3 and all(rn in recipes for rn in side_recipes.values())
+                if many or sides_all:
                     rs = '・'.join(_short_dish(x) for x in sorted(recipes)[:6])
+                    why = (f'{DASHI_ALERT_MIN_DISHES}品以上' if many else '副菜1・副菜2・サラダのすべて')
                     out.append(f'【だしの使いすぎ】{_meal_lab(d, slot)}：「{w}」を使う料理が{len(recipes)}品あります'
-                               f'（{DASHI_ALERT_MIN_DISHES}品以上でアラート。{rs}）')
+                               f'（{why}でアラート。{rs}）')
     return out
 
 
@@ -5760,6 +5792,7 @@ def _seasoning_alerts(data):
     jobs = [
         ('調味料の重複（1食内）', lambda: _alerts_seasoning_same_meal(data)),
         ('メニュー名の味付けワード', lambda: _alerts_flavor_gap(data)),
+        ('メニュー名の味付けワード（同じ食事）', lambda: _alerts_flavor_same_meal(data)),
         ('食材と調味料の素材被り', lambda: _alerts_from_rule(data, check_rule8, '素材の重複')),
         ('葉物×バターの炒め物', lambda: _alerts_from_rule(data, check_rule38, 'バター×葉物の間隔')),
         ('同じ仲間の食材（赤しそ系など）', lambda: _alerts_family_same_meal(data)),
@@ -6113,6 +6146,8 @@ SETTINGS_SPEC = [
      'メニュー名に入っていても、隣り合いのNo.30で見ない野菜'),
     ('No.8 味付けワードを空ける日数', '数値', 'FLAVOR_GAP_DAYS', 'float',
      'メニュー名の味付けワードが、この日数未満の間隔で別の食事にも出たら確認アラート（昼=0日・夜=0.5日で計算。3＝3日。0にすると見ない）'),
+    ('だしの使いすぎアラート：副菜1・副菜2・サラダのすべてに使う', '数値', 'DASHI_ALERT_SIDES_ALL', 'int',
+     '1＝副菜1・副菜2・サラダの3枠のすべてに和風だしを使っているときも確認アラート（品数に関わらず）。0にすると、品数だけで見る'),
     ('だしの使いすぎアラートの品数', '数値', 'DASHI_ALERT_MIN_DISHES', 'int',
      '1食（昼/夜は別）で、和風だしを使う料理がこの品数以上あると確認アラート（4＝5品中4品以上。0にすると見ない）'),
     ('No.8 味付けワード（メニュー名が被るとNG）', 'キーワード', 'FLAVOR_NAME_WORDS', 'words',
